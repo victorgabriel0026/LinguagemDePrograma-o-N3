@@ -7,6 +7,7 @@ from flask import Flask, request, jsonify
 from flask_sqlalchemy import SQLAlchemy
 from jose import jwt
 from sqlalchemy.exc import IntegrityError
+from werkzeug.exceptions import HTTPException
 from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
@@ -40,6 +41,45 @@ with app.app_context():
     db.create_all()
 
 
+# ------------------- TRATAMENTO DE EXCEÇÕES (HTTP) ---------------
+class ApiError(Exception):
+    """Erro de negócio que vira uma resposta JSON com o código HTTP indicado."""
+
+    def __init__(self, status_code, message):
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
+
+@app.errorhandler(ApiError)
+def tratar_api_error(e):
+    # 400, 401, 404, 409, 422...: erros previstos pela própria API
+    return jsonify({"message": e.message}), e.status_code
+
+
+@app.errorhandler(IntegrityError)
+def tratar_integridade(e):
+    # 409 Conflict: violação de campo único (username, email, ra, cpf)
+    db.session.rollback()
+    return jsonify({"message": "Registro duplicado: valor já cadastrado"}), 409
+
+
+@app.errorhandler(HTTPException)
+def tratar_http(e):
+    # 404 (rota inexistente), 405 (método não permitido), 415 etc.
+    # Devolve JSON no lugar da página HTML padrão do Flask.
+    return jsonify({"message": e.description}), e.code
+
+
+@app.errorhandler(Exception)
+def tratar_inesperado(e):
+    # 500 Internal Server Error: qualquer erro não previsto.
+    # Não expõe detalhes internos ao cliente.
+    db.session.rollback()
+    app.logger.exception("Erro inesperado")
+    return jsonify({"message": "Erro interno do servidor"}), 500
+
+
 # ------------------------------ JWT -----------------------------
 def generate_jwt(payload):
     return jwt.encode(payload,
@@ -53,6 +93,7 @@ def verify_jwt(token):
                           app.config["SECRET_KEY"],
                           algorithms=[app.config["ALGORITHM"]])
     except jose.exceptions.JWTError as e:
+        # inclui assinatura inválida, token mal formado e token expirado
         print(e)
         return None
 
@@ -62,13 +103,12 @@ def exige_token(f):
     def wrapper(*args, **kwargs):
         authorization = request.headers.get("Authorization")
         if authorization is None:
-            return jsonify({"message": "Token is missing"}), 401
+            raise ApiError(401, "Token is missing")
         if not authorization.startswith("Bearer "):
-            return jsonify({"message": "Token is invalid"}), 401
+            raise ApiError(401, "Token is invalid")
         token = authorization.split(" ")[1]
-        payload = verify_jwt(token)
-        if payload is None:
-            return jsonify({"message": "Token is invalid"}), 401
+        if verify_jwt(token) is None:
+            raise ApiError(401, "Token is invalid")
         return f(*args, **kwargs)
     return wrapper
 
@@ -81,6 +121,13 @@ def aluno_json(a):
 
 def user_json(u):
     return {"id": u.id, "username": u.username, "email": u.email}
+
+
+def buscar_ou_404(model, obj_id, nome):
+    obj = db.session.get(model, obj_id)
+    if obj is None:
+        raise ApiError(404, f"{nome} não encontrado")
+    return obj
 
 
 def validar_aluno(data):
@@ -100,22 +147,24 @@ def validar_aluno(data):
     return None
 
 
+def exigir_aluno_valido(data):
+    erro = validar_aluno(data)
+    if erro:
+        raise ApiError(400, erro)
+
+
 # --------------------------- AUTENTICAÇÃO ------------------------
 @app.route("/register", methods=["POST"])
 def register():
     data = request.get_json(silent=True) or {}
     for campo in ("username", "email", "password"):
         if not data.get(campo):
-            return jsonify({"message": f"Campo obrigatório: {campo}"}), 400
+            raise ApiError(400, f"Campo obrigatório: {campo}")
     novo = User(username=data["username"],
                 email=data["email"],
                 password=generate_password_hash(data["password"]))
     db.session.add(novo)
-    try:
-        db.session.commit()
-    except IntegrityError:
-        db.session.rollback()
-        return jsonify({"message": "username ou email já cadastrado"}), 409
+    db.session.commit()  # IntegrityError -> handler devolve 409
     return jsonify(user_json(novo)), 201
 
 
@@ -123,17 +172,17 @@ def register():
 def login():
     data = request.get_json(silent=True) or {}
     if not data.get("username") or not data.get("password"):
-        return jsonify({"message": "username e password são obrigatórios"}), 400
+        raise ApiError(400, "username e password são obrigatórios")
     user = User.query.filter_by(username=data["username"]).first()
-    if user and check_password_hash(user.password, data["password"]):
-        agora = datetime.datetime.now(datetime.timezone.utc)
-        payload = {
-            "exp": agora + datetime.timedelta(minutes=30),
-            "iat": agora,
-            "sub": str(user.id),
-        }
-        return jsonify({"token": generate_jwt(payload), "user": user_json(user)}), 200
-    return jsonify({"message": "Invalid username or password"}), 422
+    if not user or not check_password_hash(user.password, data["password"]):
+        raise ApiError(422, "Invalid username or password")
+    agora = datetime.datetime.now(datetime.timezone.utc)
+    payload = {
+        "exp": agora + datetime.timedelta(minutes=30),
+        "iat": agora,
+        "sub": str(user.id),
+    }
+    return jsonify({"token": generate_jwt(payload), "user": user_json(user)}), 200
 
 
 # ------------------------------ USERS ----------------------------
@@ -146,39 +195,28 @@ def list_users():
 @app.route("/users/<int:user_id>", methods=["GET"])
 @exige_token
 def get_user(user_id):
-    user = db.session.get(User, user_id)
-    if not user:
-        return jsonify({"message": "Usuário não encontrado"}), 404
-    return jsonify(user_json(user)), 200
+    return jsonify(user_json(buscar_ou_404(User, user_id, "Usuário"))), 200
 
 
 @app.route("/users/<int:user_id>", methods=["PUT"])
 @exige_token
 def update_user(user_id):
-    user = db.session.get(User, user_id)
-    if not user:
-        return jsonify({"message": "Usuário não encontrado"}), 404
+    user = buscar_ou_404(User, user_id, "Usuário")
     data = request.get_json(silent=True) or {}
     if not data.get("username") and not data.get("password"):
-        return jsonify({"message": "Envie username e/ou password"}), 400
+        raise ApiError(400, "Envie username e/ou password")
     if data.get("username"):
         user.username = data["username"]
     if data.get("password"):
         user.password = generate_password_hash(data["password"])
-    try:
-        db.session.commit()
-    except IntegrityError:
-        db.session.rollback()
-        return jsonify({"message": "username já cadastrado"}), 409
+    db.session.commit()  # IntegrityError -> 409
     return jsonify(user_json(user)), 200
 
 
 @app.route("/users/<int:user_id>", methods=["DELETE"])
 @exige_token
 def delete_user(user_id):
-    user = db.session.get(User, user_id)
-    if not user:
-        return jsonify({"message": "Usuário não encontrado"}), 404
+    user = buscar_ou_404(User, user_id, "Usuário")
     db.session.delete(user)
     db.session.commit()
     return jsonify({"message": "Usuário deletado com sucesso"}), 200
@@ -189,18 +227,12 @@ def delete_user(user_id):
 @exige_token
 def criar_aluno():
     data = request.get_json(silent=True)
-    erro = validar_aluno(data)
-    if erro:
-        return jsonify({"message": erro}), 400
+    exigir_aluno_valido(data)
     aluno = Aluno(nome=data["nome"], idade=data["idade"], curso=data["curso"],
                   ra=str(data["ra"]), cpf=str(data["cpf"]),
                   email=data.get("email"))
     db.session.add(aluno)
-    try:
-        db.session.commit()
-    except IntegrityError:
-        db.session.rollback()
-        return jsonify({"message": "ra ou cpf já cadastrado"}), 409
+    db.session.commit()  # IntegrityError -> 409
     return jsonify(aluno_json(aluno)), 201
 
 
@@ -209,6 +241,8 @@ def criar_aluno():
 def listar_alunos():
     busca = request.args.get("busca")
     ordem = request.args.get("ordem")
+    if ordem and ordem not in ("nome", "idade"):
+        raise ApiError(400, "ordem deve ser 'nome' ou 'idade'")
     query = Aluno.query
     if busca:
         termo = f"%{busca}%"
@@ -217,50 +251,35 @@ def listar_alunos():
         query = query.order_by(db.func.lower(Aluno.nome))
     elif ordem == "idade":
         query = query.order_by(Aluno.idade)
-    elif ordem:
-        return jsonify({"message": "ordem deve ser 'nome' ou 'idade'"}), 400
     return jsonify([aluno_json(a) for a in query.all()]), 200
 
 
 @app.route("/alunos/<int:aluno_id>", methods=["GET"])
 @exige_token
 def ver_aluno(aluno_id):
-    aluno = db.session.get(Aluno, aluno_id)
-    if not aluno:
-        return jsonify({"message": "Aluno não encontrado"}), 404
-    return jsonify(aluno_json(aluno)), 200
+    return jsonify(aluno_json(buscar_ou_404(Aluno, aluno_id, "Aluno"))), 200
 
 
 @app.route("/alunos/<int:aluno_id>", methods=["PUT"])
 @exige_token
 def alterar_aluno(aluno_id):
-    aluno = db.session.get(Aluno, aluno_id)
-    if not aluno:
-        return jsonify({"message": "Aluno não encontrado"}), 404
+    aluno = buscar_ou_404(Aluno, aluno_id, "Aluno")
     data = request.get_json(silent=True)
-    erro = validar_aluno(data)
-    if erro:
-        return jsonify({"message": erro}), 400
+    exigir_aluno_valido(data)
     aluno.nome = data["nome"]
     aluno.idade = data["idade"]
     aluno.curso = data["curso"]
     aluno.ra = str(data["ra"])
     aluno.cpf = str(data["cpf"])
     aluno.email = data.get("email")
-    try:
-        db.session.commit()
-    except IntegrityError:
-        db.session.rollback()
-        return jsonify({"message": "ra ou cpf já cadastrado"}), 409
+    db.session.commit()  # IntegrityError -> 409
     return jsonify(aluno_json(aluno)), 200
 
 
 @app.route("/alunos/<int:aluno_id>", methods=["DELETE"])
 @exige_token
 def excluir_aluno(aluno_id):
-    aluno = db.session.get(Aluno, aluno_id)
-    if not aluno:
-        return jsonify({"message": "Aluno não encontrado"}), 404
+    aluno = buscar_ou_404(Aluno, aluno_id, "Aluno")
     db.session.delete(aluno)
     db.session.commit()
     return jsonify({"message": "Aluno deletado com sucesso"}), 200

@@ -24,10 +24,17 @@ A Chamada API permite cadastrar usuários do sistema, que fazem login e recebem 
 ```
 .
 ├── app.py             # código da API
+├── conftest.py        # configuração e fixtures dos testes (pytest)
+├── pytest.ini         # configuração do pytest
+├── requirements.txt   # dependências
 ├── settings.toml      # configurações gerais
 ├── .secrets.toml      # chave secreta (não vai para o GitHub)
 ├── .gitignore
 ├── README.md
+├── testes/
+│   ├── test_auth.py   # módulo de autenticação (JWT, register, login)
+│   ├── test_alunos.py # validação, CRUD, busca e ordenação
+│   └── test_erros.py  # tratamento de exceções por código HTTP
 └── instance/
     └── app.db         # banco SQLite (criado automaticamente)
 ```
@@ -44,7 +51,7 @@ flask_api\Scripts\activate
 2. Instalar as dependências:
 
 ```powershell
-pip install flask flask-sqlalchemy python-jose dynaconf
+pip install -r requirements.txt
 ```
 
 3. Criar o arquivo `settings.toml`:
@@ -172,13 +179,57 @@ GET /alunos?busca=a&ordem=idade      busca com ordenação
 |---|---|
 | 200 | operação realizada (listar, ver, alterar, excluir, login) |
 | 201 | usuário ou aluno criado |
-| 400 | campo faltando ou inválido, ou `ordem` diferente de `nome`/`idade` |
+| 400 | campo faltando ou inválido, JSON malformado, ou `ordem` diferente de `nome`/`idade` |
 | 401 | token ausente, mal formado, inválido ou expirado |
-| 404 | usuário ou aluno não encontrado |
+| 404 | usuário, aluno ou rota não encontrados |
+| 405 | método HTTP não permitido na rota |
 | 409 | username, email, RA ou CPF já cadastrado |
 | 422 | usuário ou senha incorretos no login |
+| 500 | erro inesperado no servidor |
 
-## Como testar (PowerShell)
+Todos os erros são devolvidos em JSON, no formato `{"message": "..."}`.
+
+## Tratamento de exceções
+
+Os erros são tratados de forma centralizada em `app.py`, de acordo com o código HTTP:
+
+| Tratador | Código | O que captura |
+|---|---|---|
+| `ApiError` | 400, 401, 404, 422 | erros previstos pela API (validação, token, recurso inexistente, login inválido) |
+| `IntegrityError` | 409 | violação de campo único (username, email, RA, CPF), com `rollback` do banco |
+| `HTTPException` | 404, 405... | rota inexistente ou método não permitido, em JSON no lugar da página HTML do Flask |
+| `Exception` | 500 | qualquer erro inesperado, registrado no log e sem expor detalhes ao cliente |
+
+As rotas lançam `ApiError(status, mensagem)` quando algo está errado, e o tratador correspondente monta a resposta.
+
+## Testes automatizados
+
+Os testes usam o **pytest** e o cliente de testes do Flask. Eles rodam com um banco SQLite **em memória** e uma chave de teste (definidos no `conftest.py`), então não alteram o `instance/app.db`.
+
+| Arquivo | O que cobre |
+|---|---|
+| `testes/test_auth.py` | módulo de autenticação: `generate_jwt`, `verify_jwt` (token expirado, chave errada, token inválido), `/register`, `/login`, decorator `exige_token` em todas as rotas protegidas e rotas de usuários |
+| `testes/test_alunos.py` | `validar_aluno`, CRUD de alunos, busca, ordenação, 400, 404 e 409 |
+| `testes/test_erros.py` | 404 e 405 em JSON, JSON malformado (400), erro inesperado (500 sem vazar detalhes), 409 com rollback |
+
+Para rodar, com o ambiente virtual ativo e na pasta raiz do projeto:
+
+```powershell
+pip install pytest
+pytest
+```
+
+Outros comandos úteis:
+
+```powershell
+pytest testes/test_auth.py     # só o módulo de autenticação
+pytest -k "login"              # só testes com "login" no nome
+pytest -x                      # para no primeiro erro
+```
+
+Resultado atual: **75 testes passando**.
+
+## Teste manual das rotas (PowerShell)
 
 Com o servidor rodando em um terminal, use outro terminal:
 
@@ -209,7 +260,8 @@ Invoke-RestMethod -Uri "http://localhost:5000/alunos?busca=ped&ordem=idade" -Hea
 ## Observações de segurança
 
 - Senhas nunca são salvas em texto puro.
-- `.secrets.toml` e `instance/app.db` não devem ir para o GitHub (já estão no `.gitignore`).
+- `.secrets.toml`, `instance/app.db`, o ambiente virtual e `.pytest_cache/` não devem ir para o GitHub (já estão no `.gitignore`).
+- Erros inesperados devolvem apenas "Erro interno do servidor"; o detalhe fica no log.
 - O servidor do Flask usado aqui é de desenvolvimento, não de produção.
 
 ## Repositório
